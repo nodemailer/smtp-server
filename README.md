@@ -24,6 +24,10 @@ const { SMTPServer } = require('smtp-server');
 
 The `smtp-server/lib/*` deep imports (for example `require('smtp-server/lib/smtp-connection')`) keep working as well. In TypeScript the public types, such as `SMTPServerOptions`, `SMTPServerSession`, `SMTPServerAddress` and `SMTPServerDataStream`, are exported from the package root.
 
+## Setting the greeting delay
+
+`greetingDelay` sets the number of milliseconds the server waits before starting the initial `220` greeting. It defaults to `100`. For listeners that serve many short-lived connections, set it lower. A value of `0` schedules the greeting on the next timer turn. The server still rejects commands that arrive before the greeting.
+
 ## Using the SIZE extension
 
 Set the `size` option to advertise a maximum message size to clients. Declared sizes in `MAIL FROM:<addr> SIZE=nnn` parameters are checked against the limit, but by default the actual transfer size is not enforced by the server itself. Message data is streamed to the application, so it is up to the application to decide what to do with an oversized message (or to set `rejectOversized`, see below). Check `stream.sizeExceeded` in your `onData` handler to detect oversized messages:

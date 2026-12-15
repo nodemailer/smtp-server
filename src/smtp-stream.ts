@@ -5,8 +5,10 @@ import type { SMTPServerDataStream } from './types.js';
 // event loop. Keeps a single chunk full of commands from blocking everything else
 const MAX_SYNC_COMMANDS = 100;
 
-// the sequence that ends the DATA payload
-const END_SEQUENCE = Buffer.from('\r\n.\r\n');
+const DOT = 0x2e;
+const CR = 0x0d;
+const LF = 0x0a;
+const LINE_DOT = Buffer.from([LF, DOT]);
 
 /** Options of SMTPStream, on top of the Writable stream options */
 export interface SMTPStreamOptions extends WritableOptions {
@@ -33,6 +35,8 @@ export class SMTPStream extends Writable {
     _remainder: string;
     _lastBytes: Buffer | false;
     _maxCommandLength: number;
+    _readingCommands = false;
+    onCommandBatchEnd?: () => void;
 
     constructor(options?: SMTPStreamOptions) {
         // init Writable
@@ -183,6 +187,7 @@ export class SMTPStream extends Writable {
                 }
 
                 busy = true;
+                this._readingCommands = true;
                 // NB! the loop must always leave 'busy' cleared, including when
                 // a command handler throws, otherwise the parser would ignore
                 // every later readLine() call and the connection would hang
@@ -242,6 +247,8 @@ export class SMTPStream extends Writable {
                     }
                 } finally {
                     busy = false;
+                    this._readingCommands = false;
+                    this.onCommandBatchEnd?.();
                 }
             };
 
@@ -252,116 +259,103 @@ export class SMTPStream extends Writable {
         }
     }
 
-    /**
-     * Processes a chunk in data mode. Escape dots are removed and final dot ends the data mode.
-     */
+    /** Finds the next DATA terminator or dot-stuffing escape. */
+    _findDataDot(chunk: Buffer, limit: number): number {
+        if (this._atDataStart && chunk[0] === DOT && (chunk[1] === DOT || (chunk[1] === CR && chunk[2] === LF))) {
+            return 0;
+        }
+
+        for (let newline = chunk.indexOf(LINE_DOT, 1); newline !== -1 && newline + 1 < limit; newline = chunk.indexOf(LINE_DOT, newline + 2)) {
+            let dot = newline + 1;
+            let next = chunk[dot + 1];
+            if (next === DOT || (chunk[dot - 2] === CR && next === CR && chunk[dot + 2] === LF)) {
+                return dot;
+            }
+        }
+        return -1;
+    }
+
+    /** Processes a chunk in data mode, removing escape dots and the terminator. */
     _feedDataStream(chunk: Buffer, done: Callback): void {
-        // only called in data mode, which always has a stream
-        const dataStream = this._dataStream as SMTPServerDataStream;
-        let i: number;
-        let len: number;
-        let handled: boolean;
-        let buf: Buffer;
+        let prefix = this._lastBytes;
+        this._lastBytes = false;
+        let scan = chunk;
+        let prefixLength = 0;
+        let dot = -1;
 
-        if (this._lastBytes && this._lastBytes.length) {
-            chunk = Buffer.concat([this._lastBytes, chunk], this._lastBytes.length + chunk.length);
-            this._lastBytes = false;
-        }
-
-        len = chunk.length;
-
-        // Check if the data does not start with the end terminator. NB! this must
-        // test _atDataStart and not just dataBytes: if the first DATA line is a
-        // single dot (transmitted dot-stuffed as "..") and it arrived as its own
-        // chunk, then the escape dot was already stripped and the remaining "." is
-        // content, not a terminator, even though nothing has been emitted yet.
-        // Otherwise an attacker can end DATA early by controlling TCP segmentation
-        // and smuggle additional SMTP commands into the data phase
-        if (this._atDataStart && len >= 3 && Buffer.compare(chunk.subarray(0, 3), Buffer.from('.\r\n')) === 0) {
-            this._endDataMode(false, chunk.subarray(3), done);
-            return;
-        }
-
-        // check if the first symbol is a escape dot
-        if (this._atDataStart && len >= 2 && chunk[0] === 0x2e && chunk[1] === 0x2e) {
-            chunk = chunk.subarray(1);
-            len--;
-            // the escape dot is consumed payload, so the leading dot from now on is
-            // content and never a terminator
-            this._atDataStart = false;
-        }
-
-        // seek for the stream ending
-        for (i = 2; i < len - 2; i++) {
-            // if the dot is the first char in a line
-            if (chunk[i] === 0x2e && chunk[i - 1] === 0x0a) {
-                // if the dot matches end terminator
-                if (Buffer.compare(chunk.subarray(i - 2, i + 3), END_SEQUENCE) === 0) {
-                    // everything before the terminator is message content, including
-                    // the CRLF that ends the last line. NB! the loop starts at i=2,
-                    // so this always emits at least that trailing CRLF - skipping it
-                    // when i is exactly 2 would silently truncate the body whenever
-                    // the terminator happens to straddle a chunk boundary
-                    buf = chunk.subarray(0, i);
-                    this._countDataBytes(buf.length);
-                    this._endDataMode(buf, chunk.subarray(i + 3), done);
-
-                    return;
-                }
-
-                // check if the dot is an escape char and remove it
-                if (chunk[i + 1] === 0x2e) {
-                    buf = chunk.subarray(0, i);
-
-                    this._lastBytes = false; // clear remainder bytes
-                    this._countDataBytes(buf.length); // increment byte counter
-
-                    // emit what we already have and continue without the dot
-                    if (dataStream.writable) {
-                        dataStream.write(buf);
-                    }
-
-                    let rest = chunk.subarray(i + 1);
-                    setImmediate(() => this._feedDataStream(rest, done));
-                    return;
-                }
-            }
-        }
-
-        // keep the last bytes
-        if (chunk.length < 4) {
-            this._lastBytes = chunk;
-        } else {
-            this._lastBytes = chunk.subarray(chunk.length - 4);
-        }
-
-        // if current chunk is longer than the remainder bytes we keep for later emit the available bytes
-        if (this._lastBytes.length < chunk.length) {
-            buf = chunk.subarray(0, chunk.length - this._lastBytes.length);
-            this._countDataBytes(buf.length);
-
-            // write to stream but stop if need to wait for drain
-            if (dataStream.writable) {
-                handled = dataStream.write(buf);
-                if (!handled && !dataStream.destroyed) {
-                    // a stream that the application destroys never drains, it only closes
-                    let onDrain = (): void => {
-                        dataStream.removeListener('drain', onDrain);
-                        dataStream.removeListener('close', onDrain);
-                        done();
-                    };
-                    dataStream.once('drain', onDrain);
-                    dataStream.once('close', onDrain);
-                } else {
-                    return done();
-                }
+        if (prefix) {
+            if (chunk.length <= 4) {
+                // The whole input is small enough to handle in the boundary buffer.
+                chunk = scan = Buffer.concat([prefix, chunk]);
             } else {
-                return done();
+                // Dots in the first two new bytes may need a lookbehind. Looking
+                // at four new bytes also covers the CRLF after either of them.
+                if (prefix.includes(DOT) || chunk[0] === DOT || chunk[1] === DOT) {
+                    let boundary = Buffer.concat([prefix, chunk.subarray(0, 4)]);
+                    dot = this._findDataDot(boundary, prefix.length + 2);
+                    if (dot !== -1) {
+                        scan = boundary;
+                        prefixLength = prefix.length;
+                    }
+                }
+                if (dot === -1) {
+                    this._writeDataBuffer(prefix);
+                }
             }
-        } else {
-            // nothing to emit, continue with the input stream
+        }
+
+        if (dot === -1) {
+            dot = this._findDataDot(scan, scan.length - 2);
+        }
+        if (dot !== -1) {
+            let payload = scan.subarray(0, dot);
+            if (scan[dot + 1] !== DOT) {
+                // The CRLF before the terminator belongs to the message.
+                this._countDataBytes(payload.length);
+                return this._endDataMode(payload, chunk.subarray(dot + 3 - prefixLength), done);
+            }
+
+            // The first dot is the escape. Once consumed, the second is message
+            // content, even when it is the only byte left in this chunk.
+            this._atDataStart = false;
+            this._writeDataBuffer(payload);
+            if (dot < prefixLength) {
+                this._lastBytes = scan.subarray(dot + 1, prefixLength);
+            } else {
+                chunk = chunk.subarray(dot + 1 - prefixLength);
+            }
+            return this._whenDataWritable(() => setImmediate(() => this._feedDataStream(chunk, done)));
+        }
+
+        let end = Math.max(0, chunk.length - 4);
+        this._lastBytes = chunk.subarray(end);
+        this._writeDataBuffer(chunk.subarray(0, end));
+        this._whenDataWritable(done);
+    }
+
+    _writeDataBuffer(chunk: Buffer): void {
+        if (chunk.length) {
+            const dataStream = this._dataStream as SMTPServerDataStream;
+            this._countDataBytes(chunk.length);
+            if (dataStream.writable) {
+                dataStream.write(chunk);
+            }
+        }
+    }
+
+    _whenDataWritable(done: Callback): void {
+        const dataStream = this._dataStream as SMTPServerDataStream;
+        if (!dataStream.writableNeedDrain || dataStream.destroyed) {
             return done();
         }
+        // A stream the application destroys closes without draining.
+        let onDrain = (): void => {
+            dataStream.removeListener('drain', onDrain);
+            dataStream.removeListener('close', onDrain);
+            done();
+        };
+        dataStream.once('drain', onDrain);
+        dataStream.once('close', onDrain);
     }
 
     /**

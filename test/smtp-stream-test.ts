@@ -1,5 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
 import { SMTPStream } from '../src/smtp-stream.js';
 
 describe('SMTPStream', () => {
@@ -149,6 +150,33 @@ describe('SMTPStream', () => {
         // would hang until the socket times out
         continuation();
         assert.deepStrictEqual(seen, ['BOOM', 'NOOP', 'QUIT']);
+    });
+
+    it('preserves DATA framing at every split in a message followed by a command', async () => {
+        const wire = Buffer.from('..\r\n\x00.Binary\xff\r\n...abc\r\n\r\n..\r\n.\r\nQUIT\r\n', 'latin1');
+        const expected = Buffer.from('.\r\n\x00.Binary\xff\r\n..abc\r\n\r\n.\r\n', 'latin1');
+
+        for (let split = 1; split < wire.length; split++) {
+            let parser = new SMTPStream();
+            let commands: string[] = [];
+            parser.oncommand = (command, next) => {
+                commands.push(command.toString());
+                next?.();
+            };
+            let stream = parser.startDataMode(expected.length - 1);
+            let chunks: Buffer[] = [];
+            stream.on('data', chunk => chunks.push(chunk));
+            stream.once('end', () => parser.continue());
+            let finished = once(parser, 'finish');
+            parser.write(wire.subarray(0, split));
+            parser.end(wire.subarray(split));
+            await finished;
+
+            assert.deepStrictEqual(Buffer.concat(chunks), expected, `split at byte ${split}`);
+            assert.strictEqual(stream.byteLength, expected.length);
+            assert.strictEqual(stream.sizeExceeded, true);
+            assert.deepStrictEqual(commands, ['QUIT']);
+        }
     });
 
     // How the payload is split across TCP segments is under the sender's control and

@@ -27,6 +27,32 @@ const openData = async (client: RawClient): Promise<void> => {
 const plainOptions = { disableReverseLookup: true, authOptional: true, hideSTARTTLS: true };
 
 describe('Connection lifecycle', () => {
+    describe('greeting delay', () => {
+        it('waits for the configured delay and rejects a partial command sent before the greeting', async () => {
+            await withServer({ ...plainOptions, greetingDelay: 250 }, async ({ port }) => {
+                let start = performance.now();
+                let client = await RawClient.connect(port);
+                try {
+                    client.write('EHLO client.example.com');
+                    let reply = await client.read();
+                    assert.ok(performance.now() - start >= 225);
+                    assert.strictEqual(reply?.code, 421);
+                    assert.match(reply.text, /You talk too soon/);
+                    assert.strictEqual(await client.read(), null);
+                } finally {
+                    client.close();
+                }
+            });
+        });
+
+        it('sends the greeting and accepts commands with a zero delay', async () => {
+            await withClient({ ...plainOptions, greetingDelay: 0 }, async (client, greeting) => {
+                assert.strictEqual(greeting?.code, 220);
+                assert.strictEqual((await client.command('NOOP'))?.code, 250);
+            });
+        });
+    });
+
     describe('implicit TLS', () => {
         it('times out an idle TLS session with a 421 and not as a failed handshake', async () => {
             let errors: Error[] = [];
@@ -91,7 +117,9 @@ describe('Connection lifecycle', () => {
                 },
                 async client => {
                     assert.strictEqual((await client.command('EHLO client.example.com'))!.code, 250);
-                    assert.strictEqual((await client.command('STARTTLS'))!.code, 220);
+                    client.write('NOOP\r\nSTARTTLS\r\n');
+                    assert.strictEqual((await client.read())!.code, 250);
+                    assert.strictEqual((await client.read())!.code, 220);
 
                     let secure = new RawClient(tls.connect({ socket: client.socket, rejectUnauthorized: false }));
                     try {
@@ -216,6 +244,39 @@ describe('Connection lifecycle', () => {
     });
 
     describe('back pressure', () => {
+        it('batches ready replies and flushes while a pipelined command waits', async () => {
+            let finishMailFrom: (() => void) | undefined;
+            await withClient(
+                {
+                    ...plainOptions,
+                    onMailFrom(address, session, callback) {
+                        finishMailFrom = callback;
+                    }
+                },
+                async (client, greeting, server) => {
+                    assert.strictEqual((await client.command('EHLO client.example.com'))?.code, 250);
+                    let socket = [...server.connections][0]!._socket;
+                    let writes = 0;
+                    socket.write = new Proxy(socket.write, {
+                        apply(target, receiver, args) {
+                            writes++;
+                            return Reflect.apply(target, receiver, args);
+                        }
+                    });
+                    client.write('NOOP\r\nMAIL FROM:<sender@example.com>\r\nRCPT TO:<rcpt@example.com>\r\nDATA\r\n');
+                    assert.strictEqual((await client.read())?.code, 250);
+                    assert.ok(finishMailFrom);
+                    finishMailFrom();
+                    assert.strictEqual((await client.read())?.code, 250);
+                    assert.strictEqual((await client.read())?.code, 250);
+                    assert.strictEqual((await client.read())?.code, 354);
+                    assert.strictEqual(writes, 3);
+                    client.write('.\r\n');
+                    assert.strictEqual((await client.read())?.code, 250);
+                }
+            );
+        });
+
         it('stops reading commands while the client does not read the replies', async () => {
             await withServer(plainOptions, async ({ server, port }) => {
                 let socket = net.connect(port, '127.0.0.1');
