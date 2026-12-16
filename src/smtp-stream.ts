@@ -317,7 +317,8 @@ export class SMTPStream extends Writable {
                 }
 
                 // The first dot is the escape. Once consumed, the second is message
-                // content, even when it is the only byte left in this chunk.
+                // content, even when it is the only byte left in this chunk. Cleared
+                // here as well because _writeDataBuffer does not when payload is empty.
                 this._atDataStart = false;
                 this._writeDataBuffer(payload);
                 if (dot < prefixLength) {
@@ -325,8 +326,7 @@ export class SMTPStream extends Writable {
                 } else {
                     chunk = chunk.subarray(dot + 1 - prefixLength);
                 }
-                const dataStream = this._dataStream as SMTPServerDataStream;
-                if (escapes < MAX_SYNC_ESCAPES && (!dataStream.writableNeedDrain || dataStream.destroyed)) {
+                if (escapes < MAX_SYNC_ESCAPES && this._dataWritable()) {
                     continue;
                 }
                 return this._whenDataWritable(() => setImmediate(() => this._feedDataStream(chunk, done)));
@@ -350,11 +350,17 @@ export class SMTPStream extends Writable {
         }
     }
 
-    _whenDataWritable(done: Callback): void {
+    /** True when the data stream takes more input without waiting for a drain. */
+    _dataWritable(): boolean {
         const dataStream = this._dataStream as SMTPServerDataStream;
-        if (!dataStream.writableNeedDrain || dataStream.destroyed) {
+        return !dataStream.writableNeedDrain || dataStream.destroyed;
+    }
+
+    _whenDataWritable(done: Callback): void {
+        if (this._dataWritable()) {
             return done();
         }
+        const dataStream = this._dataStream as SMTPServerDataStream;
         // A stream the application destroys closes without draining.
         let onDrain = (): void => {
             dataStream.removeListener('drain', onDrain);

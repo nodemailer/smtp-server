@@ -152,27 +152,47 @@ describe('SMTPStream', () => {
         assert.deepStrictEqual(seen, ['BOOM', 'NOOP', 'QUIT']);
     });
 
+    // Feeds the wire bytes through a parser in DATA mode, in the given pieces, followed
+    // by commands; returns the message body, the data stream and the commands seen
+    const runData = async (pieces: Buffer[], maxBytes: number, slowReader = false) => {
+        let parser = new SMTPStream();
+        let commands: string[] = [];
+        parser.oncommand = (command, next) => {
+            commands.push(command.toString());
+            next?.();
+        };
+        let stream = parser.startDataMode(maxBytes);
+        let chunks: Buffer[] = [];
+        if (slowReader) {
+            // a reader that lets the data stream fill up forces the drain path
+            stream.on('readable', () =>
+                setImmediate(() => {
+                    let chunk: Buffer | null;
+                    while ((chunk = stream.read() as Buffer | null) !== null) {
+                        chunks.push(chunk);
+                    }
+                })
+            );
+        } else {
+            stream.on('data', chunk => chunks.push(chunk));
+        }
+        stream.once('end', () => parser.continue());
+        let finished = once(parser, 'finish');
+        for (let piece of pieces.slice(0, -1)) {
+            parser.write(piece);
+        }
+        parser.end(pieces[pieces.length - 1]);
+        await finished;
+        return { body: Buffer.concat(chunks), stream, commands };
+    };
+
     it('preserves DATA framing at every split in a message followed by a command', async () => {
         const wire = Buffer.from('..\r\n\x00.Binary\xff\r\n...abc\r\n\r\n..\r\n.\r\nQUIT\r\n', 'latin1');
         const expected = Buffer.from('.\r\n\x00.Binary\xff\r\n..abc\r\n\r\n.\r\n', 'latin1');
 
         for (let split = 1; split < wire.length; split++) {
-            let parser = new SMTPStream();
-            let commands: string[] = [];
-            parser.oncommand = (command, next) => {
-                commands.push(command.toString());
-                next?.();
-            };
-            let stream = parser.startDataMode(expected.length - 1);
-            let chunks: Buffer[] = [];
-            stream.on('data', chunk => chunks.push(chunk));
-            stream.once('end', () => parser.continue());
-            let finished = once(parser, 'finish');
-            parser.write(wire.subarray(0, split));
-            parser.end(wire.subarray(split));
-            await finished;
-
-            assert.deepStrictEqual(Buffer.concat(chunks), expected, `split at byte ${split}`);
+            let { body, stream, commands } = await runData([wire.subarray(0, split), wire.subarray(split)], expected.length - 1);
+            assert.deepStrictEqual(body, expected, `split at byte ${split}`);
             assert.strictEqual(stream.byteLength, expected.length);
             assert.strictEqual(stream.sizeExceeded, true);
             assert.deepStrictEqual(commands, ['QUIT']);
@@ -185,32 +205,8 @@ describe('SMTPStream', () => {
         const expected = Buffer.from('.line\r\n'.repeat(lines));
 
         for (const slowReader of [false, true]) {
-            let parser = new SMTPStream();
-            let commands: string[] = [];
-            parser.oncommand = (command, next) => {
-                commands.push(command.toString());
-                next?.();
-            };
-            let stream = parser.startDataMode(expected.length);
-            let chunks: Buffer[] = [];
-            if (slowReader) {
-                // a reader that lets the data stream fill up forces the drain path
-                stream.on('readable', () => setImmediate(() => readAll()));
-                const readAll = (): void => {
-                    let chunk: Buffer | null;
-                    while ((chunk = stream.read() as Buffer | null) !== null) {
-                        chunks.push(chunk);
-                    }
-                };
-            } else {
-                stream.on('data', chunk => chunks.push(chunk));
-            }
-            stream.once('end', () => parser.continue());
-            let finished = once(parser, 'finish');
-            parser.end(wire);
-            await finished;
-
-            assert.deepStrictEqual(Buffer.concat(chunks), expected, `slow reader: ${slowReader}`);
+            let { body, stream, commands } = await runData([wire], expected.length, slowReader);
+            assert.deepStrictEqual(body, expected, `slow reader: ${slowReader}`);
             assert.strictEqual(stream.byteLength, expected.length);
             assert.strictEqual(stream.sizeExceeded, false);
             assert.deepStrictEqual(commands, ['QUIT']);
