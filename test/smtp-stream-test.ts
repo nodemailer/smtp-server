@@ -179,6 +179,44 @@ describe('SMTPStream', () => {
         }
     });
 
+    it('unstuffs a chunk with more escape dots than are handled synchronously, with and without back pressure', async () => {
+        const lines = 2500;
+        const wire = Buffer.from('..line\r\n'.repeat(lines) + '.\r\nQUIT\r\n');
+        const expected = Buffer.from('.line\r\n'.repeat(lines));
+
+        for (const slowReader of [false, true]) {
+            let parser = new SMTPStream();
+            let commands: string[] = [];
+            parser.oncommand = (command, next) => {
+                commands.push(command.toString());
+                next?.();
+            };
+            let stream = parser.startDataMode(expected.length);
+            let chunks: Buffer[] = [];
+            if (slowReader) {
+                // a reader that lets the data stream fill up forces the drain path
+                stream.on('readable', () => setImmediate(() => readAll()));
+                const readAll = (): void => {
+                    let chunk: Buffer | null;
+                    while ((chunk = stream.read() as Buffer | null) !== null) {
+                        chunks.push(chunk);
+                    }
+                };
+            } else {
+                stream.on('data', chunk => chunks.push(chunk));
+            }
+            stream.once('end', () => parser.continue());
+            let finished = once(parser, 'finish');
+            parser.end(wire);
+            await finished;
+
+            assert.deepStrictEqual(Buffer.concat(chunks), expected, `slow reader: ${slowReader}`);
+            assert.strictEqual(stream.byteLength, expected.length);
+            assert.strictEqual(stream.sizeExceeded, false);
+            assert.deepStrictEqual(commands, ['QUIT']);
+        }
+    });
+
     // How the payload is split across TCP segments is under the sender's control and
     // must never change the message the application receives. Every case below writes
     // "DATA\r\n" first and then the listed chunks, the last one through end()

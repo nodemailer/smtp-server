@@ -496,7 +496,6 @@ export class SMTPConnection extends EventEmitter {
     _closeTimer?: NodeJS.Timeout | undefined;
     _rcptIndex: Map<string, number> = new Map();
     _handlerPending = false;
-    _replyBatch = '';
 
     constructor(server: SMTPServer, socket: net.Socket | tls.TLSSocket, options?: SMTPConnectionOptions | null) {
         super();
@@ -514,7 +513,10 @@ export class SMTPConnection extends EventEmitter {
         this._server = server;
         this._socket = socket;
 
-        // Flush each reply or batch without waiting for the client to acknowledge earlier replies.
+        // Replies are written whole, one per command. With Nagle on, the reply to a command a
+        // client pipelined behind another one waits until the client acknowledged the previous
+        // reply, and a client that delays its ACKs (Linux does by 40ms) waits that long for
+        // every batch
         if (typeof socket.setNoDelay === 'function') {
             socket.setNoDelay(true);
         }
@@ -818,24 +820,10 @@ export class SMTPConnection extends EventEmitter {
         // NB! while the TLS handshake is in flight this._socket is still the raw
         // socket, so anything written here would be cleartext injected into the
         // middle of the record stream and would abort the handshake. This is the
-        // reply path, so the invariant is enforced here rather than at each
+        // single write site, so the invariant is enforced here rather than at each
         // of the callers (commands, socket timeouts, server shutdown)
         if (!this._upgrading && this._socket && !this._socket.destroyed && this._socket.readyState === 'open') {
-            let readingCommands = this._parser && this._parser._readingCommands;
-            if (this._replyBatch || (this._ready && !this._server.options.hidePIPELINING && (readingCommands || this._handlerPending))) {
-                let firstReply = !this._replyBatch;
-                this._replyBatch += payload + '\r\n';
-                // DATA, SASL challenges and greetings let the client start its next phase.
-                if (code === 354 || code === 334 || code === 220) {
-                    this._flushReplies();
-                } else if (firstReply && !readingCommands) {
-                    // An asynchronous command handler can reply and then run more
-                    // commands synchronously through its continuation. Give it that turn.
-                    process.nextTick(() => this._flushReplies());
-                }
-            } else {
-                this._socket.write(payload + '\r\n');
-            }
+            this._socket.write(payload + '\r\n');
             this._server.logger.debug(
                 {
                     tnx: 'send',
@@ -876,7 +864,6 @@ export class SMTPConnection extends EventEmitter {
      * Close socket
      */
     close(): void {
-        this._flushReplies();
         if (!this._socket.destroyed && this._socket.writable) {
             this._socket.end();
         }
@@ -933,7 +920,6 @@ export class SMTPConnection extends EventEmitter {
         });
 
         parser.oncommand = (command, callback) => this._onCommand(command, callback);
-        parser.onCommandBatchEnd = () => this._flushReplies();
 
         parser.on('error', err => {
             // if this fires on plaintext buffered before a STARTTLS handshake then
@@ -1104,26 +1090,12 @@ export class SMTPConnection extends EventEmitter {
      */
     _whenWritable(next: () => void): void {
         let socket = this._socket;
-        // Allow for UTF-8 encoding when checking the pending batch against the socket limit.
-        if (this._replyBatch && socket.writableLength + this._replyBatch.length * 3 >= socket.writableHighWaterMark) {
-            this._flushReplies();
-        }
         if (socket.writableNeedDrain && !socket.destroyed) {
             // no need to clean up if the socket closes instead, the parser is closed with it
             socket.once('drain', next);
             return;
         }
         next();
-    }
-
-    _flushReplies(): void {
-        if (this._replyBatch) {
-            let batch = this._replyBatch;
-            this._replyBatch = '';
-            if (!this._upgrading && !this._socket.destroyed && this._socket.readyState === 'open') {
-                this._socket.write(batch);
-            }
-        }
     }
 
     /**
@@ -2704,7 +2676,6 @@ export class SMTPConnection extends EventEmitter {
     }
 
     upgrade(callback: () => void, secureCallback?: () => void): void {
-        this._flushReplies();
         this._socket.unpipe(this._parser as SMTPStream);
 
         // Whatever the parser still holds (the rest of the chunk it is working on, the

@@ -26,7 +26,7 @@ The `smtp-server/lib/*` deep imports (for example `require('smtp-server/lib/smtp
 
 ## Setting the greeting delay
 
-`greetingDelay` sets the number of milliseconds the server waits before starting the initial `220` greeting. It defaults to `100`. For listeners that serve many short-lived connections, set it lower. A value of `0` schedules the greeting on the next timer turn. The server still rejects commands that arrive before the greeting.
+`greetingDelay` sets the number of milliseconds the server waits before starting the initial `220` greeting. It defaults to `100`. For listeners that serve many short-lived connections, set it lower. A value of `0` schedules the greeting on the next timer turn. A client that sends anything before the greeting, even an incomplete command line, gets `421` and the connection is closed.
 
 ## Using the SIZE extension
 

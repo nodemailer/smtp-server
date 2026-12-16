@@ -5,6 +5,9 @@ import type { SMTPServerDataStream } from './types.js';
 // event loop. Keeps a single chunk full of commands from blocking everything else
 const MAX_SYNC_COMMANDS = 100;
 
+// How many escape dots to remove from the DATA payload synchronously before yielding
+const MAX_SYNC_ESCAPES = 1000;
+
 const DOT = 0x2e;
 const CR = 0x0d;
 const LF = 0x0a;
@@ -35,8 +38,6 @@ export class SMTPStream extends Writable {
     _remainder: string;
     _lastBytes: Buffer | false;
     _maxCommandLength: number;
-    _readingCommands = false;
-    onCommandBatchEnd?: () => void;
 
     constructor(options?: SMTPStreamOptions) {
         // init Writable
@@ -187,7 +188,6 @@ export class SMTPStream extends Writable {
                 }
 
                 busy = true;
-                this._readingCommands = true;
                 // NB! the loop must always leave 'busy' cleared, including when
                 // a command handler throws, otherwise the parser would ignore
                 // every later readLine() call and the connection would hang
@@ -247,8 +247,6 @@ export class SMTPStream extends Writable {
                     }
                 } finally {
                     busy = false;
-                    this._readingCommands = false;
-                    this.onCommandBatchEnd?.();
                 }
             };
 
@@ -277,60 +275,69 @@ export class SMTPStream extends Writable {
 
     /** Processes a chunk in data mode, removing escape dots and the terminator. */
     _feedDataStream(chunk: Buffer, done: Callback): void {
-        let prefix = this._lastBytes;
-        this._lastBytes = false;
-        let scan = chunk;
-        let prefixLength = 0;
-        let dot = -1;
+        // Escape dots are handled in a loop, yielding to the event loop after
+        // MAX_SYNC_ESCAPES of them so a chunk full of dot-stuffed lines can not block it
+        for (let escapes = 1; ; escapes++) {
+            let prefix = this._lastBytes;
+            this._lastBytes = false;
+            let scan = chunk;
+            let prefixLength = 0;
+            let dot = -1;
 
-        if (prefix) {
-            if (chunk.length <= 4) {
-                // The whole input is small enough to handle in the boundary buffer.
-                chunk = scan = Buffer.concat([prefix, chunk]);
-            } else {
-                // Dots in the first two new bytes may need a lookbehind. Looking
-                // at four new bytes also covers the CRLF after either of them.
-                if (prefix.includes(DOT) || chunk[0] === DOT || chunk[1] === DOT) {
-                    let boundary = Buffer.concat([prefix, chunk.subarray(0, 4)]);
-                    dot = this._findDataDot(boundary, prefix.length + 2);
-                    if (dot !== -1) {
-                        scan = boundary;
-                        prefixLength = prefix.length;
+            if (prefix) {
+                if (chunk.length <= 4) {
+                    // The whole input is small enough to handle in the boundary buffer.
+                    chunk = scan = Buffer.concat([prefix, chunk]);
+                } else {
+                    // Dots in the first two new bytes may need a lookbehind. Looking
+                    // at four new bytes also covers the CRLF after either of them.
+                    if (prefix.includes(DOT) || chunk[0] === DOT || chunk[1] === DOT) {
+                        let boundary = Buffer.concat([prefix, chunk.subarray(0, 4)]);
+                        dot = this._findDataDot(boundary, prefix.length + 2);
+                        if (dot !== -1) {
+                            scan = boundary;
+                            prefixLength = prefix.length;
+                        }
+                    }
+                    if (dot === -1) {
+                        this._writeDataBuffer(prefix);
                     }
                 }
-                if (dot === -1) {
-                    this._writeDataBuffer(prefix);
+            }
+
+            if (dot === -1) {
+                dot = this._findDataDot(scan, scan.length - 2);
+            }
+            if (dot !== -1) {
+                let payload = scan.subarray(0, dot);
+                if (scan[dot + 1] !== DOT) {
+                    // The CRLF before the terminator belongs to the message.
+                    this._countDataBytes(payload.length);
+                    return this._endDataMode(payload, chunk.subarray(dot + 3 - prefixLength), done);
                 }
-            }
-        }
 
-        if (dot === -1) {
-            dot = this._findDataDot(scan, scan.length - 2);
-        }
-        if (dot !== -1) {
-            let payload = scan.subarray(0, dot);
-            if (scan[dot + 1] !== DOT) {
-                // The CRLF before the terminator belongs to the message.
-                this._countDataBytes(payload.length);
-                return this._endDataMode(payload, chunk.subarray(dot + 3 - prefixLength), done);
+                // The first dot is the escape. Once consumed, the second is message
+                // content, even when it is the only byte left in this chunk.
+                this._atDataStart = false;
+                this._writeDataBuffer(payload);
+                if (dot < prefixLength) {
+                    this._lastBytes = scan.subarray(dot + 1, prefixLength);
+                } else {
+                    chunk = chunk.subarray(dot + 1 - prefixLength);
+                }
+                const dataStream = this._dataStream as SMTPServerDataStream;
+                if (escapes < MAX_SYNC_ESCAPES && (!dataStream.writableNeedDrain || dataStream.destroyed)) {
+                    continue;
+                }
+                return this._whenDataWritable(() => setImmediate(() => this._feedDataStream(chunk, done)));
             }
 
-            // The first dot is the escape. Once consumed, the second is message
-            // content, even when it is the only byte left in this chunk.
-            this._atDataStart = false;
-            this._writeDataBuffer(payload);
-            if (dot < prefixLength) {
-                this._lastBytes = scan.subarray(dot + 1, prefixLength);
-            } else {
-                chunk = chunk.subarray(dot + 1 - prefixLength);
-            }
-            return this._whenDataWritable(() => setImmediate(() => this._feedDataStream(chunk, done)));
+            let end = Math.max(0, chunk.length - 4);
+            this._lastBytes = chunk.subarray(end);
+            this._writeDataBuffer(chunk.subarray(0, end));
+            this._whenDataWritable(done);
+            return;
         }
-
-        let end = Math.max(0, chunk.length - 4);
-        this._lastBytes = chunk.subarray(end);
-        this._writeDataBuffer(chunk.subarray(0, end));
-        this._whenDataWritable(done);
     }
 
     _writeDataBuffer(chunk: Buffer): void {
