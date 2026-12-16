@@ -611,7 +611,7 @@ export class SMTPConnection extends EventEmitter {
             }
 
             // Keep a small delay for detecting early talkers
-            let readyTimer = setTimeout(() => this.connectionReady(), 100);
+            let readyTimer = setTimeout(() => this.connectionReady(), this._server.options.greetingDelay ?? 100);
             // Unref timer so connection init delay doesn't prevent process exit
             readyTimer.unref();
         });
@@ -699,13 +699,19 @@ export class SMTPConnection extends EventEmitter {
                 }
 
                 onSecureIfNeeded(() => {
-                    this._ready = true; // Start accepting data from input
+                    if (this._closing || this._closed) {
+                        return;
+                    }
+                    if (this._parser && this._parser._remainder) {
+                        return this.send(421, this.name + ' You talk too soon');
+                    }
 
                     if (!this._server.options.useXClient && !this._server.options.useXForward) {
                         this.emitConnection();
                     }
 
                     this._sendGreeting();
+                    this._ready = true;
 
                     if (typeof next === 'function') {
                         next();

@@ -287,6 +287,8 @@ export interface SMTPServerOptions extends tls.TlsOptions, net.ServerOpts {
      * This message is appended to the default ESMTP response.
      */
     banner?: string | undefined;
+    /** Milliseconds to wait before starting the initial SMTP greeting. Defaults to 100. */
+    greetingDelay?: ms | undefined;
     /**
      * optional format of the HELO/EHLO greeting line, the first %s is the server name and
      * the second one the client hostname
