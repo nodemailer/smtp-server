@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.22.0](https://github.com/nodemailer/smtp-server/compare/v3.21.12...v3.22.0) (2026-12-16)
+
+
+### Features
+
+* add greetingDelay option, reject early partial input, faster DATA unstuffing ([#303](https://github.com/nodemailer/smtp-server/issues/303)) ([6aa99c4](https://github.com/nodemailer/smtp-server/commit/6aa99c495a9ec21f1d5edcddb484a01cf85c162c))
+
 ## [3.21.12](https://github.com/nodemailer/smtp-server/compare/v3.21.11...v3.21.12) (2026-12-13)
 
 
