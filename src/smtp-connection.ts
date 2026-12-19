@@ -526,6 +526,8 @@ export class SMTPConnection extends EventEmitter {
         this.session = {
             id: this.id
         } as SMTPServerSession;
+        // not enumerable, so the session still copies and serializes as plain data
+        Object.defineProperty(this.session, 'canReply', { value: (): boolean => this._canReply() });
 
         // how many messages have been processed
         this._transactionCounter = 0;
@@ -767,13 +769,22 @@ export class SMTPConnection extends EventEmitter {
     }
 
     /**
+     * Whether send() would write a reply now: the socket is open both ways and no TLS
+     * handshake is in flight
+     */
+    _canReply(): boolean {
+        return !this._upgrading && !!this._socket && !this._socket.destroyed && this._socket.readyState === 'open';
+    }
+
+    /**
      * Send data to socket
      *
      * @param code Response code
      * @param data If data is Array, send a multi-line response
      * @param context Optional context for enhanced status codes, false for none
+     * @param callback Called once the reply is written to the socket, or with an error if it was not
      */
-    send(code: number, data?: string | string[] | null, context?: string | false): void {
+    send(code: number, data?: string | string[] | null, context?: string | false, callback?: (err: Error | null) => void): void {
         let payload: string;
         let enhancedCode = this._getEnhancedStatusCode(code, context);
 
@@ -822,8 +833,8 @@ export class SMTPConnection extends EventEmitter {
         // middle of the record stream and would abort the handshake. This is the
         // single write site, so the invariant is enforced here rather than at each
         // of the callers (commands, socket timeouts, server shutdown)
-        if (!this._upgrading && this._socket && !this._socket.destroyed && this._socket.readyState === 'open') {
-            this._socket.write(payload + '\r\n');
+        if (this._canReply()) {
+            this._socket.write(payload + '\r\n', callback ? (err?: Error | null) => callback(err || null) : undefined);
             this._server.logger.debug(
                 {
                     tnx: 'send',
@@ -833,6 +844,10 @@ export class SMTPConnection extends EventEmitter {
                 'S:',
                 payload
             );
+        } else if (callback) {
+            let err: Error & { code?: string } = new Error('Connection closed before the reply was written');
+            err.code = 'ECONNECTION';
+            setImmediate(() => callback(err));
         }
 
         if (code === 421) {
@@ -2511,8 +2526,25 @@ export class SMTPConnection extends EventEmitter {
         const parser = this._parser;
         this._dataStream = parser.startDataMode(this._server.options.size);
 
-        let close = (err?: SMTPServerError | null, message?: string | SMTPServerDataResult[]): void => {
+        let close = (err?: SMTPServerError | null, message?: string | SMTPServerDataResult[], onReply?: (err: Error | null) => void): void => {
             let i: number, len: number;
+
+            // onReply learns once whether every reply below reached the socket
+            let pending = 1;
+            let replyError: Error | null = null;
+            let replied = (writeErr: Error | null): void => {
+                replyError = replyError || writeErr;
+                if (--pending === 0 && onReply) {
+                    onReply(replyError);
+                }
+            };
+            let reply = (code: number, data: string, context?: string): void => {
+                if (!onReply) {
+                    return this.send(code, data, context);
+                }
+                pending++;
+                this.send(code, data, context, replied);
+            };
 
             this._server.logger.debug(
                 {
@@ -2547,36 +2579,36 @@ export class SMTPConnection extends EventEmitter {
                 );
                 let replies = this._server.options.lmtp ? this.session.envelope.rcptTo.length : 1;
                 for (i = 0; i < replies; i++) {
-                    this.send(552, 'Error: message exceeds fixed maximum message size ' + this._server.options.size, 'MESSAGE_TOO_BIG');
+                    reply(552, 'Error: message exceeds fixed maximum message size ' + this._server.options.size, 'MESSAGE_TOO_BIG');
                 }
             } else if (err) {
                 if (this._server.options.lmtp) {
                     // separate error response for every recipient when using LMTP
                     for (i = 0, len = this.session.envelope.rcptTo.length; i < len; i++) {
-                        this.send(err.responseCode || 450, err.message);
+                        reply(err.responseCode || 450, err.message);
                     }
                 } else {
                     // single error response when using SMTP
-                    this.send(err.responseCode || 450, err.message);
+                    reply(err.responseCode || 450, err.message);
                 }
             } else if (Array.isArray(message)) {
                 // separate responses for every recipient when using LMTP
                 message.forEach(response => {
                     if (/Error\]$/i.test(Object.prototype.toString.call(response))) {
                         let error = response as SMTPServerError;
-                        this.send(error.responseCode || 450, error.message);
+                        reply(error.responseCode || 450, error.message);
                     } else {
-                        this.send(250, typeof response === 'string' ? response : 'OK: message accepted', 'DATA_OK');
+                        reply(250, typeof response === 'string' ? response : 'OK: message accepted', 'DATA_OK');
                     }
                 });
             } else if (this._server.options.lmtp) {
                 // separate success response for every recipient when using LMTP
                 for (i = 0, len = this.session.envelope.rcptTo.length; i < len; i++) {
-                    this.send(250, typeof message === 'string' ? message : 'OK: message accepted', 'DATA_OK');
+                    reply(250, typeof message === 'string' ? message : 'OK: message accepted', 'DATA_OK');
                 }
             } else {
                 // single success response when using SMTP
-                this.send(250, typeof message === 'string' ? message : 'OK: message queued', 'DATA_OK');
+                reply(250, typeof message === 'string' ? message : 'OK: message queued', 'DATA_OK');
             }
 
             this._transactionCounter++;
@@ -2587,14 +2619,16 @@ export class SMTPConnection extends EventEmitter {
             if (this._parser) {
                 this._parser.continue();
             }
+
+            replied(null);
         };
 
-        this._server.onData(this._dataStream, this.session, (err?: SMTPServerError | null, message?: string | SMTPServerDataResult[]) => {
+        let onDataDone = (err?: SMTPServerError | null, message?: string | SMTPServerDataResult[], onReply?: (err: Error | null) => void): void => {
             // ensure _dataStream is an object and not set to null by premature closing
             // do not continue until the stream has actually ended
             if (this._dataStream && this._dataStream.readable) {
                 let dataStream = this._dataStream;
-                dataStream.on('end', () => close(err, message));
+                dataStream.on('end', () => close(err, message, onReply));
                 // A handler that decides without reading the message (eg. one that rejects it
                 // right away) never consumes the stream, and a stream that is not read never
                 // emits 'end', so the reply would never be sent. Nothing else reads the rest of
@@ -2604,8 +2638,10 @@ export class SMTPConnection extends EventEmitter {
                 }
                 return;
             }
-            close(err, message);
-        });
+            close(err, message, onReply);
+        };
+
+        this._server.onData(this._dataStream, this.session, onDataDone);
 
         this.send(354, 'End data with <CR><LF>.<CR><LF>');
         callback();

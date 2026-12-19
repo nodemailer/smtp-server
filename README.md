@@ -93,6 +93,28 @@ const server = new SMTPServer({
 });
 ```
 
+## Checking whether the client gets the reply
+
+`session.canReply()` tells whether a reply given now would be written to the client. It returns `false` once the client has closed the connection or its side of it, while `onClose` runs only later. The `onData` callback also takes a third argument, a function called once the reply is written to the socket, or with an error when it was not. With LMTP it is called once for all the replies, with the first error.
+
+An `onData` handler that stores the message before it calls back can use both: drop the message when the client can no longer get the reply, and drop it too when the reply could not be written. A reply written to the socket can still be lost on the way, so a client may send a message again whatever the server does.
+
+```js
+const server = new SMTPServer({
+    onData(stream, session, callback) {
+        store(stream, (err, id) => {
+            if (err) {
+                return callback(err);
+            }
+            if (!session.canReply()) {
+                return remove(id);
+            }
+            callback(null, 'Queued as ' + id, err => (err ? remove(id) : release(id)));
+        });
+    }
+});
+```
+
 ## Limiting the number of recipients
 
 By default a mail transaction can have any number of recipients. Set `maxRecipients` to cap the count. Once the limit is reached, further `RCPT TO` commands are answered with `452 Error: too many recipients` (enhanced status code `4.5.3`) as RFC 5321 section 4.5.3.1.10 prescribes, and the client can continue to `DATA` with the recipients that were accepted. A recipient that was already accepted does not count again.

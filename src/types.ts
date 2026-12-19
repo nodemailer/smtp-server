@@ -231,6 +231,13 @@ export interface SMTPServerSession {
      * the EHLO capability list. Command names are case insensitive
      */
     disabledCommands?: string[] | undefined;
+    /**
+     * Whether a reply given now would be written to the client. False once the client has
+     * gone or closed its side, which the onClose handler learns only later. An onData handler
+     * can check it before calling back, to know whether the client gets the reply. Always set
+     * by the server, optional so that session objects built elsewhere still type-check
+     */
+    canReply?: (() => boolean) | undefined;
 }
 
 export interface SMTPServerDataStream extends PassThrough {
@@ -482,7 +489,11 @@ export interface SMTPServerOptions extends tls.TlsOptions, net.ServerOpts {
      * the callback to handle incoming messages ([see details](https://nodemailer.com/extras/smtp-server#processing-incoming-messages-ondata)).
      * An LMTP server can pass an array with one result per recipient as the second argument
      */
-    onData?(stream: SMTPServerDataStream, session: SMTPServerSession, callback: (err?: Error | null, message?: string | SMTPServerDataResult[]) => void): void;
+    onData?(
+        stream: SMTPServerDataStream,
+        session: SMTPServerSession,
+        callback: (err?: Error | null, message?: string | SMTPServerDataResult[], onReply?: ((err: Error | null) => void) | undefined) => void
+    ): void;
     /**
      * the callback that informs about closed client connection. The callback argument is
      * a no-op, there is nothing to wait for

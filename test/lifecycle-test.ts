@@ -282,6 +282,103 @@ describe('Connection lifecycle', () => {
     });
 
     describe('data stream', () => {
+        it('tells the onData handler that the client gets its reply', async () => {
+            let canReply: boolean | undefined;
+            let replyError: Error | null | undefined;
+            await withClient(
+                {
+                    ...plainOptions,
+                    onData(stream, session, callback) {
+                        stream.resume();
+                        stream.on('end', () => {
+                            canReply = session.canReply!();
+                            callback(null, 'Queued', err => (replyError = err));
+                        });
+                    }
+                },
+                async client => {
+                    await openData(client);
+                    assert.strictEqual((await client.command('Subject: test\r\n\r\nHello\r\n.'))!.code, 250);
+                    while (replyError === undefined) {
+                        await wait(10);
+                    }
+                }
+            );
+            assert.strictEqual(canReply, true);
+            assert.strictEqual(replyError, null);
+        });
+
+        it('reports the replies to every LMTP recipient once', async () => {
+            let reports: (Error | null)[] = [];
+            await withClient(
+                {
+                    ...plainOptions,
+                    lmtp: true,
+                    onData(stream, session, callback) {
+                        stream.resume();
+                        stream.on('end', () => callback(null, 'Delivered', err => reports.push(err)));
+                    }
+                },
+                async client => {
+                    await client.command('LHLO client.example.com');
+                    assert.strictEqual((await client.command('MAIL FROM:<sender@example.com>'))!.code, 250);
+                    assert.strictEqual((await client.command('RCPT TO:<a@example.com>'))!.code, 250);
+                    assert.strictEqual((await client.command('RCPT TO:<b@example.com>'))!.code, 250);
+                    assert.strictEqual((await client.command('DATA'))!.code, 354);
+                    client.write('Subject: test\r\n\r\nHello\r\n.\r\n');
+                    assert.strictEqual((await client.read())!.code, 250);
+                    assert.strictEqual((await client.read())!.code, 250);
+                    await wait(50);
+                }
+            );
+            assert.deepStrictEqual(reports, [null]);
+        });
+
+        for (let [how, leave] of [
+            ['closes the connection', (socket: net.Socket) => socket.destroy()],
+            ['closes its side', (socket: net.Socket) => socket.end()]
+        ] as const) {
+            it(`tells the onData handler that a client which ${how} gets no reply, before and after the callback`, async () => {
+                let onEnded!: () => void;
+                let ended = new Promise<void>(resolve => (onEnded = resolve));
+                let onLeft!: () => void;
+                let left = new Promise<void>(resolve => (onLeft = resolve));
+                let canReply: boolean | undefined;
+                let replyError: any;
+                await withClient(
+                    {
+                        ...plainOptions,
+                        onData(stream, session, callback) {
+                            stream.resume();
+                            stream.on('end', () => {
+                                onEnded();
+                                left.then(() => {
+                                    canReply = session.canReply!();
+                                    callback(null, 'Queued', err => (replyError = err));
+                                });
+                            });
+                        }
+                    },
+                    async (client, greeting, server) => {
+                        let connection: any = [...server.connections][0];
+                        await openData(client);
+                        client.write('Subject: test\r\n\r\nHello\r\n.\r\n');
+                        await ended;
+                        leave(client.socket);
+                        while (connection._socket.readyState === 'open') {
+                            await wait(10);
+                        }
+                        onLeft();
+                        while (replyError === undefined) {
+                            await wait(10);
+                        }
+                    }
+                );
+                assert.strictEqual(canReply, false);
+                assert.strictEqual(replyError?.code, 'ECONNECTION');
+            });
+        }
+
         it('replies when the onData handler rejects the message without reading it', async () => {
             await withClient(
                 {
