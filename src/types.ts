@@ -231,7 +231,22 @@ export interface SMTPServerSession {
      * the EHLO capability list. Command names are case insensitive
      */
     disabledCommands?: string[] | undefined;
+    /**
+     * Whether a reply sent now would be written to the client. It turns false as soon as the
+     * client has closed the connection or its own side of it, before onClose runs. An onData
+     * handler that stores the message before answering can check it to avoid keeping a message
+     * whose client will never see the reply, and so will send it again. Always present on
+     * sessions the server creates; optional so that session objects built elsewhere type-check
+     */
+    canReply?: (() => boolean) | undefined;
 }
+
+/**
+ * The optional third argument of the onData callback: called once the reply (with LMTP, every
+ * reply) has been written to the socket, or with an error whose code is ECONNECTION when it was
+ * not. A written reply can still be lost in transit
+ */
+export type SMTPServerReplyCallback = (err: Error | null) => void;
 
 export interface SMTPServerDataStream extends PassThrough {
     /**
@@ -480,9 +495,14 @@ export interface SMTPServerOptions extends tls.TlsOptions, net.ServerOpts {
     onRcptTo?(address: SMTPServerAddress, session: SMTPServerSession, callback: (err?: Error | null) => void): void;
     /**
      * the callback to handle incoming messages ([see details](https://nodemailer.com/extras/smtp-server#processing-incoming-messages-ondata)).
-     * An LMTP server can pass an array with one result per recipient as the second argument
+     * An LMTP server can pass an array with one result per recipient as the second argument.
+     * The optional third argument learns whether the reply was written, see SMTPServerReplyCallback
      */
-    onData?(stream: SMTPServerDataStream, session: SMTPServerSession, callback: (err?: Error | null, message?: string | SMTPServerDataResult[]) => void): void;
+    onData?(
+        stream: SMTPServerDataStream,
+        session: SMTPServerSession,
+        callback: (err?: Error | null, message?: string | SMTPServerDataResult[], onReplied?: SMTPServerReplyCallback) => void
+    ): void;
     /**
      * the callback that informs about closed client connection. The callback argument is
      * a no-op, there is nothing to wait for

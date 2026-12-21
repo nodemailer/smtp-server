@@ -17,6 +17,7 @@ import type {
     SMTPServerDataStream,
     SMTPServerEnvelopeDSN,
     SMTPServerError,
+    SMTPServerReplyCallback,
     SMTPServerSession
 } from './types.js';
 
@@ -442,6 +443,9 @@ export interface SMTPConnectionOptions {
     remotePort?: number | undefined;
 }
 
+/** A reply that ends a DATA transaction: code, text and the enhanced status code context */
+type DataReply = [code: number, text: string, context?: string];
+
 /** A command handler, called with the command line and a callback that resumes parsing */
 type CommandHandler = (this: SMTPConnection, command: Buffer, callback: () => void) => void;
 
@@ -526,6 +530,11 @@ export class SMTPConnection extends EventEmitter {
         this.session = {
             id: this.id
         } as SMTPServerSession;
+        // a method, not data: non-enumerable so that copying or serializing the session
+        // (as applications do for logging) still yields plain data
+        Object.defineProperty(this.session, 'canReply', {
+            value: (): boolean => this._isWritable()
+        });
 
         // how many messages have been processed
         this._transactionCounter = 0;
@@ -767,13 +776,24 @@ export class SMTPConnection extends EventEmitter {
     }
 
     /**
+     * Whether a reply written now would reach the socket: it is open in both directions (a
+     * client that closed its side is treated as gone) and no TLS handshake is in flight.
+     * send() writes only when this holds, and session.canReply() exposes it to handlers
+     */
+    _isWritable(): boolean {
+        return !this._upgrading && !!this._socket && !this._socket.destroyed && this._socket.readyState === 'open';
+    }
+
+    /**
      * Send data to socket
      *
      * @param code Response code
      * @param data If data is Array, send a multi-line response
      * @param context Optional context for enhanced status codes, false for none
+     * @param onWritten Called once the socket has taken the reply, or with an ECONNECTION
+     *   error when the reply was not written because the client can no longer receive it
      */
-    send(code: number, data?: string | string[] | null, context?: string | false): void {
+    send(code: number, data?: string | string[] | null, context?: string | false, onWritten?: SMTPServerReplyCallback): void {
         let payload: string;
         let enhancedCode = this._getEnhancedStatusCode(code, context);
 
@@ -822,8 +842,8 @@ export class SMTPConnection extends EventEmitter {
         // middle of the record stream and would abort the handshake. This is the
         // single write site, so the invariant is enforced here rather than at each
         // of the callers (commands, socket timeouts, server shutdown)
-        if (!this._upgrading && this._socket && !this._socket.destroyed && this._socket.readyState === 'open') {
-            this._socket.write(payload + '\r\n');
+        if (this._isWritable()) {
+            this._socket.write(payload + '\r\n', onWritten ? (err?: Error | null) => onWritten(err || null) : undefined);
             this._server.logger.debug(
                 {
                     tnx: 'send',
@@ -833,6 +853,10 @@ export class SMTPConnection extends EventEmitter {
                 'S:',
                 payload
             );
+        } else if (onWritten) {
+            let err: Error & { code?: string } = new Error('The client can no longer receive the reply');
+            err.code = 'ECONNECTION';
+            setImmediate(() => onWritten(err));
         }
 
         if (code === 421) {
@@ -2496,6 +2520,55 @@ export class SMTPConnection extends EventEmitter {
     }
 
     /**
+     * The replies that end a DATA transaction: one for SMTP, one per recipient for LMTP
+     *
+     * @param bytes Size of the message as received
+     * @param err The error the onData handler returned, if any
+     * @param message The onData result: a reply text, or per-recipient results for LMTP
+     */
+    _dataReplies(bytes: number, err?: SMTPServerError | null, message?: string | SMTPServerDataResult[]): DataReply[] {
+        let lmtp = !!this._server.options.lmtp;
+        let perRecipient = (reply: DataReply): DataReply[] => (lmtp ? this.session.envelope.rcptTo.map(() => reply) : [reply]);
+
+        if (this._isOversized(bytes)) {
+            // the server is configured to refuse a message over the limit whatever onData
+            // decided about it
+            this._server.logger.info(
+                {
+                    tnx: 'data',
+                    cid: this.id,
+                    bytes,
+                    size: this._server.options.size
+                },
+                'Rejected message of %s bytes, the limit is %s bytes',
+                bytes,
+                this._server.options.size
+            );
+            return perRecipient([552, 'Error: message exceeds fixed maximum message size ' + this._server.options.size, 'MESSAGE_TOO_BIG']);
+        }
+
+        if (err) {
+            return perRecipient([err.responseCode || 450, err.message]);
+        }
+
+        if (Array.isArray(message)) {
+            // LMTP results, one per recipient
+            return message.map((response): DataReply => {
+                if (/Error\]$/i.test(Object.prototype.toString.call(response))) {
+                    let error = response as SMTPServerError;
+                    return [error.responseCode || 450, error.message];
+                }
+                return [250, typeof response === 'string' ? response : 'OK: message accepted', 'DATA_OK'];
+            });
+        }
+
+        if (lmtp) {
+            return perRecipient([250, typeof message === 'string' ? message : 'OK: message accepted', 'DATA_OK']);
+        }
+        return [[250, typeof message === 'string' ? message : 'OK: message queued', 'DATA_OK']];
+    }
+
+    /**
      * Processes DATA by forwarding incoming stream to the onData handler
      */
     handler_DATA(command: Buffer, callback: () => void): void {
@@ -2511,9 +2584,7 @@ export class SMTPConnection extends EventEmitter {
         const parser = this._parser;
         this._dataStream = parser.startDataMode(this._server.options.size);
 
-        let close = (err?: SMTPServerError | null, message?: string | SMTPServerDataResult[]): void => {
-            let i: number, len: number;
-
+        let close = (err?: SMTPServerError | null, message?: string | SMTPServerDataResult[], onReplied?: SMTPServerReplyCallback): void => {
             this._server.logger.debug(
                 {
                     tnx: 'data',
@@ -2531,52 +2602,14 @@ export class SMTPConnection extends EventEmitter {
             // the transaction is over, the connection no longer waits for the onData handler
             this._dataStream = false;
 
-            if (this._isOversized(parser.dataBytes)) {
-                // the server is configured to refuse a message over the limit whatever onData
-                // decided about it, once for every recipient when using LMTP
-                this._server.logger.info(
-                    {
-                        tnx: 'data',
-                        cid: this.id,
-                        bytes: parser.dataBytes,
-                        size: this._server.options.size
-                    },
-                    'Rejected message of %s bytes, the limit is %s bytes',
-                    parser.dataBytes,
-                    this._server.options.size
-                );
-                let replies = this._server.options.lmtp ? this.session.envelope.rcptTo.length : 1;
-                for (i = 0; i < replies; i++) {
-                    this.send(552, 'Error: message exceeds fixed maximum message size ' + this._server.options.size, 'MESSAGE_TOO_BIG');
-                }
-            } else if (err) {
-                if (this._server.options.lmtp) {
-                    // separate error response for every recipient when using LMTP
-                    for (i = 0, len = this.session.envelope.rcptTo.length; i < len; i++) {
-                        this.send(err.responseCode || 450, err.message);
-                    }
-                } else {
-                    // single error response when using SMTP
-                    this.send(err.responseCode || 450, err.message);
-                }
-            } else if (Array.isArray(message)) {
-                // separate responses for every recipient when using LMTP
-                message.forEach(response => {
-                    if (/Error\]$/i.test(Object.prototype.toString.call(response))) {
-                        let error = response as SMTPServerError;
-                        this.send(error.responseCode || 450, error.message);
-                    } else {
-                        this.send(250, typeof response === 'string' ? response : 'OK: message accepted', 'DATA_OK');
-                    }
-                });
-            } else if (this._server.options.lmtp) {
-                // separate success response for every recipient when using LMTP
-                for (i = 0, len = this.session.envelope.rcptTo.length; i < len; i++) {
-                    this.send(250, typeof message === 'string' ? message : 'OK: message accepted', 'DATA_OK');
-                }
-            } else {
-                // single success response when using SMTP
-                this.send(250, typeof message === 'string' ? message : 'OK: message queued', 'DATA_OK');
+            let replies = this._dataReplies(parser.dataBytes, err, message);
+            replies.forEach(([code, text, context], i) => {
+                // socket write callbacks run in write order, so the callback of the last reply
+                // also tells whether the ones before it were written
+                this.send(code, text, context, i === replies.length - 1 ? onReplied : undefined);
+            });
+            if (!replies.length && onReplied) {
+                setImmediate(() => onReplied(null));
             }
 
             this._transactionCounter++;
@@ -2589,23 +2622,27 @@ export class SMTPConnection extends EventEmitter {
             }
         };
 
-        this._server.onData(this._dataStream, this.session, (err?: SMTPServerError | null, message?: string | SMTPServerDataResult[]) => {
-            // ensure _dataStream is an object and not set to null by premature closing
-            // do not continue until the stream has actually ended
-            if (this._dataStream && this._dataStream.readable) {
-                let dataStream = this._dataStream;
-                dataStream.on('end', () => close(err, message));
-                // A handler that decides without reading the message (eg. one that rejects it
-                // right away) never consumes the stream, and a stream that is not read never
-                // emits 'end', so the reply would never be sent. Nothing else reads the rest of
-                // the message then, drain it
-                if (dataStream.readableFlowing === null) {
-                    dataStream.resume();
+        this._server.onData(
+            this._dataStream,
+            this.session,
+            (err?: SMTPServerError | null, message?: string | SMTPServerDataResult[], onReplied?: SMTPServerReplyCallback) => {
+                // ensure _dataStream is an object and not set to null by premature closing
+                // do not continue until the stream has actually ended
+                if (this._dataStream && this._dataStream.readable) {
+                    let dataStream = this._dataStream;
+                    dataStream.on('end', () => close(err, message, onReplied));
+                    // A handler that decides without reading the message (eg. one that rejects it
+                    // right away) never consumes the stream, and a stream that is not read never
+                    // emits 'end', so the reply would never be sent. Nothing else reads the rest of
+                    // the message then, drain it
+                    if (dataStream.readableFlowing === null) {
+                        dataStream.resume();
+                    }
+                    return;
                 }
-                return;
+                close(err, message, onReplied);
             }
-            close(err, message);
-        });
+        );
 
         this.send(354, 'End data with <CR><LF>.<CR><LF>');
         callback();

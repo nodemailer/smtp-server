@@ -28,6 +28,7 @@ import type {
     SMTPServerOptions,
     SMTPServerSession,
     SMTPServerDataStream,
+    SMTPServerReplyCallback,
     SMTPServerAddress,
     SMTPServerAuthentication,
     SMTPServerAuthenticationResponse,
@@ -92,7 +93,9 @@ const options: SMTPServerOptions = {
             const mailFrom = envelope.mailFrom ? envelope.mailFrom.address : null;
             const recipients: string[] = envelope.rcptTo.map((rcpt: SMTPServerAddress) => rcpt.address);
             void [mailFrom, recipients, stream.sizeExceeded, stream.byteLength, session.hostNameAppearsAs || null];
-            callback(null, 'Message queued as abcdef');
+            const reachable: boolean | undefined = session.canReply?.();
+            const onReplied: SMTPServerReplyCallback = err => void (err && err.message);
+            callback(null, 'Message queued as abcdef', reachable === false ? undefined : onReplied);
         });
     },
     onClose(session) {

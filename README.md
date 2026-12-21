@@ -93,6 +93,32 @@ const server = new SMTPServer({
 });
 ```
 
+## Knowing whether the client got the reply
+
+A client that does not see the reply to its message assumes the message was not accepted and sends it again. An `onData` handler that stores the message before calling back can learn about that case in two ways:
+
+- `session.canReply()` returns `false` once the client has closed the connection or its own side of it. It turns false before `onClose` runs, so a handler can check it right before calling back and discard the message instead of answering into a closed connection.
+- The `onData` callback takes an optional third argument, a function called once the reply has been written to the socket, or with an error whose `code` is `ECONNECTION` when it was not. With LMTP it is called once, after all the per-recipient replies.
+
+```js
+const server = new SMTPServer({
+    onData(stream, session, callback) {
+        storeMessage(stream, (err, id) => {
+            if (err) {
+                return callback(err);
+            }
+            if (!session.canReply()) {
+                // the client is gone and will retry, do not keep this copy
+                return discardMessage(id);
+            }
+            callback(null, 'Queued as ' + id, err => (err ? discardMessage(id) : releaseMessage(id)));
+        });
+    }
+});
+```
+
+Written to the socket does not mean received: the connection can still fail before the client reads the reply, so a duplicate remains possible. These checks only narrow the window. `canReply` is not enumerable, so copying or serializing the session still gives plain data.
+
 ## Limiting the number of recipients
 
 By default a mail transaction can have any number of recipients. Set `maxRecipients` to cap the count. Once the limit is reached, further `RCPT TO` commands are answered with `452 Error: too many recipients` (enhanced status code `4.5.3`) as RFC 5321 section 4.5.3.1.10 prescribes, and the client can continue to `DATA` with the recipients that were accepted. A recipient that was already accepted does not count again.

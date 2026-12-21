@@ -23,6 +23,7 @@ import type {
     SMTPServerDataStream,
     SMTPServerEvents,
     SMTPServerOptions,
+    SMTPServerReplyCallback,
     SMTPServerSession
 } from './types.js';
 
@@ -353,7 +354,11 @@ export class SMTPServer extends EventEmitter {
     }
 
     /** Message handler. Override this */
-    onData(stream: SMTPServerDataStream, session: SMTPServerSession, callback: (err?: Error | null, message?: string | SMTPServerDataResult[]) => void): void {
+    onData(
+        stream: SMTPServerDataStream,
+        session: SMTPServerSession,
+        callback: (err?: Error | null, message?: string | SMTPServerDataResult[], onReplied?: SMTPServerReplyCallback) => void
+    ): void {
         let chunklen = 0;
 
         stream.on('data', (chunk: Buffer) => {
