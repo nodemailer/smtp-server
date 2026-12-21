@@ -1,5 +1,17 @@
 # Changelog
 
+## [3.23.0](https://github.com/nodemailer/smtp-server/compare/v3.22.1...v3.23.0) (2026-12-21)
+
+
+### Features
+
+* tell onData whether the client gets the reply ([450a22b](https://github.com/nodemailer/smtp-server/commit/450a22b4aae2da3cdc0512a20717b575800864ce))
+
+
+### Bug Fixes
+
+* update dependencies ([1eac259](https://github.com/nodemailer/smtp-server/commit/1eac2590c2d3381d453430fa55f20e4852e983fe))
+
 ## [3.22.1](https://github.com/nodemailer/smtp-server/compare/v3.22.0...v3.22.1) (2026-12-19)
 
 
