@@ -60,7 +60,7 @@
     "author": "Andris Reinman",
     "license": "MIT-0",
     "dependencies": {
-        "nodemailer": "11.1.0",
+        "nodemailer": "11.2.0",
         "punycode.js": "2.3.1"
     },
     "devDependencies": {
