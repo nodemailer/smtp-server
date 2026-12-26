@@ -140,8 +140,11 @@ Single file: `node --import tsx --test test/protocol-test.ts`.
 - The connection feeds the socket through `SMTPStream`, which separates
   line-based commands from the DATA payload and surfaces the message body to the
   `onData` handler as a readable stream.
-- The library never stores or queues messages itself. Size limits (the `size`
-  option, `stream.sizeExceeded`) are advisory.
+- The library never stores or queues messages itself. A `SIZE=` value declared in
+  `MAIL FROM` over the `size` option is refused (unless `hideSize` is set). The
+  actual transfer size is advisory by default (`stream.sizeExceeded`, `onData`
+  decides); with `rejectOversized` an oversized message is always answered with
+  552, and `onData` still receives the whole stream.
 - Security-sensitive surfaces: command/address parsing, the DATA stream, SASL
   mechanisms, STARTTLS, and PROXY protocol parsing. Treat all of these as
   untrusted input.
@@ -165,8 +168,9 @@ Single file: `node --import tsx --test test/protocol-test.ts`.
 Our applications (e.g. EmailEngine) are packaged into self-contained
 single-file executables with **[@yao-pkg/pkg](https://github.com/yao-pkg/pkg)**.
 `pkg` bundles CommonJS into a V8 snapshot and **cannot handle pure ESM
-modules**. Because `smtp-server` and its dependency tree are bundled into those
-executables, two rules apply:
+modules**. `smtp-server` and its dependency tree are bundled into those
+executables, which is the reason for the second rule below. The Node.js minimum is
+this package's own, EmailEngine itself needs Node 22.19 or newer:
 
 - **Node.js 20 is the minimum supported version.** Runtime code, tests and
   tooling must work on Node 20, 22 and 24 (`engines.node` is `>=20.0.0`,
@@ -235,7 +239,7 @@ In practice:
 ## CI / Code Quality
 
 - `.github/workflows/test.yml` - lint, format check and the test suite on
-  maintained Node lines (currently 20.x, 22.x and 24.x, coverage on 24.x,
+  maintained Node lines (currently 20.x, 22.x, 24.x and latest, coverage on 24.x,
   `npm run test:cjs` on 22.x and 24.x), plus Bun.
 - `.github/workflows/release.yaml` - release-please + npm publish (Node 24).
 - `.github/workflows/stale.yml` - stale issue/PR housekeeping.
