@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.23.5](https://github.com/nodemailer/smtp-server/compare/v3.23.4...v3.23.5) (2026-12-28)
+
+
+### Bug Fixes
+
+* update dependencies ([624c584](https://github.com/nodemailer/smtp-server/commit/624c5843a69d9640fcfb8909649e94b8db6f6609))
+
 ## [3.23.4](https://github.com/nodemailer/smtp-server/compare/v3.23.3...v3.23.4) (2026-12-26)
 
 
