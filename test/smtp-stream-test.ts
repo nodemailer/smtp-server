@@ -199,6 +199,19 @@ describe('SMTPStream', () => {
         }
     });
 
+    it('does not unstuff dots after a bare LF', async () => {
+        const wire = Buffer.from('one\n..two\r\nthree\r\n..four\r\n.\r\nQUIT\r\n', 'latin1');
+        const expected = Buffer.from('one\n..two\r\nthree\r\n.four\r\n', 'latin1');
+
+        for (let split = 1; split < wire.length; split++) {
+            let { body, stream, commands } = await runData([wire.subarray(0, split), wire.subarray(split)], expected.length);
+            assert.deepStrictEqual(body, expected, `split at byte ${split}`);
+            assert.strictEqual(stream.byteLength, expected.length);
+            assert.strictEqual(stream.sizeExceeded, false);
+            assert.deepStrictEqual(commands, ['QUIT']);
+        }
+    });
+
     it('unstuffs a chunk with more escape dots than are handled synchronously, with and without back pressure', async () => {
         const lines = 2500;
         const wire = Buffer.from('..line\r\n'.repeat(lines) + '.\r\nQUIT\r\n');

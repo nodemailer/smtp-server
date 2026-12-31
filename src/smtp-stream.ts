@@ -266,7 +266,7 @@ export class SMTPStream extends Writable {
         for (let newline = chunk.indexOf(LINE_DOT, 1); newline !== -1 && newline + 1 < limit; newline = chunk.indexOf(LINE_DOT, newline + 2)) {
             let dot = newline + 1;
             let next = chunk[dot + 1];
-            if (next === DOT || (chunk[dot - 2] === CR && next === CR && chunk[dot + 2] === LF)) {
+            if (chunk[dot - 2] === CR && (next === DOT || (next === CR && chunk[dot + 2] === LF))) {
                 return dot;
             }
         }
